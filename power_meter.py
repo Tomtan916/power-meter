@@ -49,10 +49,10 @@ FIELDS = [
     ("gpu_idle", "GPUのアイドル時 (W)", 0.0),
     ("base", "その他の固定分: マザボ/SSD/ファン等 (W)", 30.0),
     ("eff", "電源ユニットの効率 (%)", 85.0),
-    ("price", "電気代の単価 (円/kWh)", 31.0),
+    ("price", "電気代の単価 (円/kWh = 1000Wを1時間使った料金)", 31.0),
 ]
 DEFAULTS = {k: v for k, _, v in FIELDS}
-DEFAULTS.update({"cpu_key": "", "gpu_key": "", "gpu_mode": "none"})  # gpu_mode: none / igpu / dgpu
+DEFAULTS.update({"cpu_key": "", "gpu_key": "", "gpu_mode": "none", "log_on": 0.0})  # gpu_mode: none / igpu / dgpu
 
 
 # ------------------------------------------------------------------ データ
@@ -128,6 +128,61 @@ def wall_watts(dc_w, eff_pct):
 def guess_idle(tdp_w, lo=2.0, hi=15.0):
     """アイドル電力はデータが無いので TDP の約10% (2〜15W) と仮置きする。"""
     return round(max(lo, min(hi, tdp_w * 0.10)), 1)
+
+
+LOG_PATH = os.path.join(os.path.expanduser("~"), "power_log.csv")
+LOG_HEADER = ["時間帯(開始)", "平均消費電力(W)", "最大(W)", "平均CPU使用率(%)", "測定秒数", "この時間の電力量(kWh)", "方式"]
+
+
+class HourlyLog:
+    """1秒ごとの値を1時間ぶんまとめて、1時間に1行だけCSVに追記する。
+    1年で約8,760行(約0.6MB)なので、何年使ってもファイルは大きくならない。"""
+
+    def __init__(self, path=LOG_PATH):
+        self.path = path
+        self.hour = None
+        self._clear()
+
+    def _clear(self):
+        self.sum_w = self.max_w = self.sum_cpu = self.kwh = self.secs = 0.0
+        self.n = 0
+        self.mode = ""
+
+    def add(self, w, cpu_pct, dt, mode):
+        h = time.strftime("%Y-%m-%d %H:00")
+        if self.hour is None:
+            self.hour = h
+        elif h != self.hour:  # 時刻が次の時間帯に入ったら、前の1時間を書き出す
+            self.flush()
+            self.hour = h
+        self.sum_w += w
+        self.max_w = max(self.max_w, w)
+        self.sum_cpu += cpu_pct
+        self.kwh += w * dt / 3_600_000.0
+        self.secs += dt
+        self.n += 1
+        self.mode = mode
+
+    def flush(self):
+        """たまっている分を1行書き出す(アプリ終了時は、途中の時間帯も測定秒数つきで書く)。"""
+        if self.n == 0:
+            return
+        new_file = not os.path.exists(self.path)
+        try:
+            with open(self.path, "a", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                if new_file:
+                    w.writerow(LOG_HEADER)
+                w.writerow([self.hour, f"{self.sum_w / self.n:.1f}", f"{self.max_w:.1f}",
+                            f"{self.sum_cpu / self.n:.0f}", f"{self.secs:.0f}", f"{self.kwh:.5f}", self.mode])
+        except OSError:
+            pass  # 書けなくてもアプリは止めない
+        self._clear()
+
+
+def cost_yen(watts, hours, price_per_kwh):
+    """watts のまま hours 時間使ったときの電気代(円)。単価は 1kWh あたりの円。"""
+    return watts / 1000.0 * hours * price_per_kwh
 
 
 # ------------------------------------------------------------------ 実測の読み取り (任意)
@@ -298,8 +353,7 @@ class App:
         self.gpu_util = None
         self.stop = False
         self.reset_totals()
-        self.log_file = None
-        self.log_writer = None
+        self.logger = HourlyLog() if self.s.get("log_on") else None
 
         self.ital = tkfont.Font(family=FONT, size=9, slant="italic")
         self.norm = tkfont.Font(family=FONT, size=9)
@@ -359,6 +413,11 @@ class App:
         self.stats = ttk.Label(self.root, text="", font=(FONT, 10), justify="left")
         self.stats.pack(anchor="w", **pad)
 
+        costbox = ttk.LabelFrame(self.root, text="電気代の目安（直近1分の平均の電力で、使い続けた場合）")
+        costbox.pack(fill="x", **pad)
+        self.cost_label = ttk.Label(costbox, text="", font=(FONT, 11), justify="left")
+        self.cost_label.pack(anchor="w", padx=8, pady=4)
+
         # 部品選択
         parts = ttk.LabelFrame(self.root, text="部品を選ぶ")
         parts.pack(fill="x", **pad)
@@ -390,8 +449,8 @@ class App:
         btns.pack(fill="x", **pad)
         ttk.Button(btns, text="設定を適用", command=self.apply_settings).pack(side="left")
         ttk.Button(btns, text="積算をリセット", command=self.reset_totals).pack(side="left", padx=6)
-        self.log_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(btns, text="CSVに記録する", variable=self.log_var,
+        self.log_var = tk.BooleanVar(value=bool(self.s.get("log_on")))
+        ttk.Checkbutton(btns, text="CSVに記録する(1時間に1行)", variable=self.log_var,
                         command=self.toggle_log).pack(side="left", padx=6)
 
         note = ("※ ソフトで測れるのは一部だけ。壁の電力計とは数十%ずれることがあります。\n"
@@ -472,21 +531,19 @@ class App:
     # ---------- CSV ----------
     def toggle_log(self):
         if self.log_var.get():
-            path = os.path.join(os.path.expanduser("~"), "power_log.csv")
-            new_file = not os.path.exists(path)
-            self.log_file = open(path, "a", newline="", encoding="utf-8-sig")
-            self.log_writer = csv.writer(self.log_file)
-            if new_file:
-                self.log_writer.writerow(["時刻", "CPU使用率(%)", "GPU使用率(%)", "合計(W)", "CPU(W)", "GPU(W)", "方式"])
-            messagebox.showinfo("記録開始", f"次のファイルに追記します:\n{path}")
+            self.logger = HourlyLog()
+            self.s["log_on"] = 1.0
+            messagebox.showinfo("記録開始", f"1時間ごとの平均・最大の電力を、1時間に1行だけ追記します:\n{LOG_PATH}\n"
+                                "（1年で約0.6MBなので、何年使っても大きくなりません）")
         else:
             self.close_log()
+            self.s["log_on"] = 0.0
+        save_settings(self.s)
 
     def close_log(self):
-        if self.log_file:
-            self.log_file.close()
-        self.log_file = None
-        self.log_writer = None
+        if self.logger:
+            self.logger.flush()
+        self.logger = None
 
     # ---------- メインループ ----------
     def tick(self):
@@ -524,7 +581,9 @@ class App:
         h, rem = divmod(elapsed, 3600)
         m, sec = divmod(rem, 60)
         cost = self.kwh * s["price"]
-        month = avg * 24 * 30 / 1000.0 * s["price"]
+        recent = list(self.hist)[-60:]
+        r_avg = sum(recent) / len(recent)
+        price = s["price"]
 
         self.big.config(text=f"{w:,.0f} W")
         gpu_txt = f"GPU {gpu_w:.0f}W({gpu_mode})" if mode == "dgpu" else "GPU -"
@@ -532,16 +591,18 @@ class App:
                                f"その他 {s['base']:.0f}W(固定値)"))
         self.stats.config(text=(
             f"平均 {avg:,.0f} W　最大 {self.max_w:,.0f} W　経過 {h}:{m:02d}:{sec:02d}\n"
-            f"積算 {self.kwh:.4f} kWh　≒ {cost:,.2f} 円\n"
-            f"この平均で24時間×30日つけっぱなしなら 約 {month:,.0f} 円/月"
+            f"起動してからの積算 {self.kwh:.4f} kWh　≒ {cost:,.2f} 円"
+        ))
+        self.cost_label.config(text=(
+            f"直近1分の平均 {r_avg:,.0f} W（単価 {price:g} 円/kWh）\n"
+            f"　2時間使うと　　　　約 {cost_yen(r_avg, 2, price):,.1f} 円\n"
+            f"　24時間使うと　　　　約 {cost_yen(r_avg, 24, price):,.0f} 円\n"
+            f"　1か月(30日)つけっぱなし 約 {cost_yen(r_avg, 24 * 30, price):,.0f} 円"
         ))
         self.draw_graph()
 
-        if self.log_writer:
-            self.log_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), f"{cpu_pct:.0f}",
-                                      "" if self.gpu_util is None else f"{self.gpu_util:.0f}",
-                                      f"{w:.1f}", f"{cpu_w:.1f}", f"{gpu_w:.1f}", f"CPU{cpu_mode}/GPU{gpu_mode}"])
-            self.log_file.flush()
+        if self.logger:
+            self.logger.add(w, cpu_pct, dt, f"CPU{cpu_mode}/GPU{gpu_mode}")
         self.root.after(1000, self.tick)
 
     def draw_graph(self):
