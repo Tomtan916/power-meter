@@ -180,9 +180,36 @@ class HourlyLog:
         self._clear()
 
 
+def unit_price(total_yen, kwh):
+    """請求書の「電気代(円)」÷「使用量(kWh)」で、1kWhあたりの単価(円)を求める。入力が不正なら None。"""
+    try:
+        if total_yen > 0 and kwh > 0:
+            return total_yen / kwh
+    except TypeError:
+        pass
+    return None
+
+
+def parse_number(text):
+    """'8,500' / '８５００' / '320.5' のような入力を数値にする。読めなければ None。"""
+    t = str(text).strip().replace(",", "").replace("，", "").replace("円", "").replace("kWh", "").replace("kwh", "")
+    t = t.translate(str.maketrans("０１２３４５６７８９．", "0123456789."))
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
 def cost_yen(watts, hours, price_per_kwh):
     """watts のまま hours 時間使ったときの電気代(円)。単価は 1kWh あたりの円。"""
     return watts / 1000.0 * hours * price_per_kwh
+
+
+def unit_price(monthly_kwh, monthly_yen):
+    """毎月の使用量(kWh)と電気代(円)から、1kWhあたりの平均単価(円)を出す。"""
+    if monthly_kwh <= 0 or monthly_yen <= 0:
+        raise ValueError("使用量と電気代は、0より大きい数字を入れてください")
+    return monthly_yen / monthly_kwh
 
 
 # ------------------------------------------------------------------ 実測の読み取り (任意)
@@ -335,6 +362,117 @@ class PartPicker(tk.Toplevel):
         self.destroy()
 
 
+# ------------------------------------------------------------------ 単価の計算ダイアログ
+class PriceCalc(tk.Toplevel):
+    """検針票の「使用量」と「電気代」を入れると、1kWhあたりの単価を計算する。"""
+
+    def __init__(self, master, on_use):
+        super().__init__(master)
+        self.on_use = on_use
+        self.result = None
+        self.title("電気代の単価を計算")
+        self.resizable(False, False)
+        self.transient(master)
+
+        body = ttk.Frame(self)
+        body.pack(padx=14, pady=10)
+        ttk.Label(body, text="毎月の消費電力(使用量)は、どのくらいですか？").grid(row=0, column=0, columnspan=2, sticky="w")
+        self.kwh = tk.StringVar()
+        ttk.Entry(body, textvariable=self.kwh, width=10).grid(row=1, column=0, sticky="w", pady=(2, 8))
+        ttk.Label(body, text="kWh　（検針票の「使用量」。例: 300）").grid(row=1, column=1, sticky="w", padx=6)
+
+        ttk.Label(body, text="電気代は、いくらですか？").grid(row=2, column=0, columnspan=2, sticky="w")
+        self.yen = tk.StringVar()
+        ttk.Entry(body, textvariable=self.yen, width=10).grid(row=3, column=0, sticky="w", pady=(2, 8))
+        ttk.Label(body, text="円　（その月の請求額。例: 9300）").grid(row=3, column=1, sticky="w", padx=6)
+
+        self.out = ttk.Label(body, text="→ 数字を入れると、1kWhあたりの単価が出ます", font=(FONT, 11, "bold"))
+        self.out.grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(body, text="※ 基本料金や燃料費調整額なども含めた平均の単価になります。",
+                  font=(FONT, 8), foreground="#555").grid(row=5, column=0, columnspan=2, sticky="w")
+
+        btn = ttk.Frame(self)
+        btn.pack(anchor="e", padx=14, pady=(0, 10))
+        ttk.Button(btn, text="この単価を使う", command=self.use).pack(side="left", padx=4)
+        ttk.Button(btn, text="キャンセル", command=self.destroy).pack(side="left")
+        for var in (self.kwh, self.yen):
+            var.trace_add("write", lambda *_: self.update_result())
+
+    def update_result(self):
+        try:
+            self.result = unit_price(float(self.kwh.get().replace(",", "")), float(self.yen.get().replace(",", "")))
+            self.out.config(text=f"→ 1kWhあたり 約 {self.result:.2f} 円")
+        except ValueError:
+            self.result = None
+            self.out.config(text="→ 数字を入れると、1kWhあたりの単価が出ます")
+
+    def use(self):
+        if self.result is None:
+            messagebox.showerror("入力エラー", "使用量(kWh)と電気代(円)を、0より大きい数字で入れてください。")
+            return
+        self.on_use(self.result)
+        self.destroy()
+
+
+# ------------------------------------------------------------------ 電気代の単価を計算するダイアログ
+class PriceCalc(tk.Toplevel):
+    """請求書の「使用量(kWh)」と「電気代(円)」を入れると、単価(円/kWh)を自動で計算する。"""
+
+    def __init__(self, master, on_apply):
+        super().__init__(master)
+        self.on_apply = on_apply
+        self.title("電気代の単価を計算する")
+        self.resizable(False, False)
+        self.transient(master)
+
+        ttk.Label(self, text="電気代の請求書（または検針票・アプリ）を見て、1か月ぶんの数字を入れてください。",
+                  font=(FONT, 9), wraplength=420, justify="left").grid(row=0, column=0, columnspan=3,
+                                                                        padx=10, pady=(10, 6), sticky="w")
+        ttk.Label(self, text="毎月の消費電力量は？").grid(row=1, column=0, padx=10, pady=4, sticky="w")
+        self.kwh = tk.StringVar()
+        e1 = ttk.Entry(self, textvariable=self.kwh, width=12)
+        e1.grid(row=1, column=1, pady=4)
+        ttk.Label(self, text="kWh（使用量）").grid(row=1, column=2, padx=6, sticky="w")
+
+        ttk.Label(self, text="電気代はいくらですか？").grid(row=2, column=0, padx=10, pady=4, sticky="w")
+        self.yen = tk.StringVar()
+        e2 = ttk.Entry(self, textvariable=self.yen, width=12)
+        e2.grid(row=2, column=1, pady=4)
+        ttk.Label(self, text="円（請求額）").grid(row=2, column=2, padx=6, sticky="w")
+
+        self.result = ttk.Label(self, text="数字を入れると、単価が自動で計算されます。", font=(FONT, 11, "bold"))
+        self.result.grid(row=3, column=0, columnspan=3, padx=10, pady=8, sticky="w")
+        ttk.Label(self, text="※ 請求額には基本料金や燃料費調整額なども含まれるため、実際の「1kWhあたり」より少し高めの単価になります。"
+                             "\n   （ふだんの電気代の目安としては、この値で問題ありません）",
+                  font=(FONT, 8), foreground="#555", justify="left").grid(row=4, column=0, columnspan=3,
+                                                                          padx=10, sticky="w")
+        btn = ttk.Frame(self)
+        btn.grid(row=5, column=0, columnspan=3, pady=10)
+        self.ok = ttk.Button(btn, text="この単価を使う", command=self.apply, state="disabled")
+        self.ok.pack(side="left", padx=4)
+        ttk.Button(btn, text="キャンセル", command=self.destroy).pack(side="left", padx=4)
+
+        for e in (e1, e2):
+            e.bind("<KeyRelease>", lambda _e: self.update_result())
+        e1.focus_set()
+        self.price = None
+
+    def update_result(self):
+        p = unit_price(parse_number(self.yen.get()), parse_number(self.kwh.get()))
+        self.price = p
+        if p is None:
+            self.result.config(text="数字を入れると、単価が自動で計算されます。")
+            self.ok.config(state="disabled")
+        else:
+            self.result.config(text=f"単価は 約 {p:.2f} 円/kWh です")
+            self.ok.config(state="normal")
+
+    def apply(self):
+        if self.price is not None:
+            self.on_apply(round(self.price, 2))
+            self.destroy()
+
+
 # ------------------------------------------------------------------ アプリ本体
 class App:
     def __init__(self, root):
@@ -444,6 +582,10 @@ class App:
             var = tk.StringVar(value=f"{self.s[key]:g}")
             ttk.Entry(box, textvariable=var, width=8).grid(row=i, column=1, padx=6, pady=2)
             self.entries[key] = var
+            if key == "price":
+                ttk.Button(box, text="計算…", width=7, command=self.open_price_calc).grid(row=i, column=2, padx=2)
+            if key == "price":
+                ttk.Button(box, text="計算…", width=7, command=self.open_price_calc).grid(row=i, column=2, padx=4)
 
         btns = ttk.Frame(self.root)
         btns.pack(fill="x", **pad)
@@ -456,6 +598,13 @@ class App:
         note = ("※ ソフトで測れるのは一部だけ。壁の電力計とは数十%ずれることがあります。\n"
                 "※ 実測に切り替わる条件: CPU=LibreHardwareMonitorを管理者で起動 / GPU=NVIDIA製(nvidia-smi)")
         ttk.Label(self.root, text=note, font=(FONT, 8), foreground="#555").pack(anchor="w", padx=10, pady=(0, 8))
+
+    def open_price_calc(self):
+        PriceCalc(self.root, self.set_price)
+
+    def set_price(self, price):
+        self.entries["price"].set(f"{price:g}")
+        self.apply_settings()
 
     # ---------- 部品選択 ----------
     def pick_cpu(self):
