@@ -22,6 +22,11 @@ app.set_cpu(next(c for c in app.cpus if c["model"] == "Core i7-920"))
 app.set_gpu(next(g for g in app.gpus if g["model"] == "GeForce RTX 4090"))
 assert app.s["cpu_max"] == 130.0 and app.s["gpu_max"] == 450.0, (app.s["cpu_max"], app.s["gpu_max"])
 
+# ヘルプ(右上の「？」)を開く
+help_dlg = pm.HelpDialog(root)
+help_dlg.update()
+help_dlg.destroy()
+
 # 単価の計算ダイアログ: 300kWhで9,300円 → 31円/kWh
 assert pm.unit_price(9300, 300) == 31.0
 assert pm.unit_price(0, 300) is None and pm.unit_price(9300, 0) is None and pm.unit_price(None, 300) is None
