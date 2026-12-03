@@ -21,6 +21,9 @@ jobs:
       - name: Install dependencies
         run: pip install pyinstaller psutil
 
+      - name: Smoke test (画面を立ち上げて確認)
+        run: python smoke_test.py
+
       - name: Build exe
         run: pyinstaller --onefile --windowed --name power_meter power_meter.py
 

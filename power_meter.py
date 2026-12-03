@@ -1,11 +1,12 @@
 """
-だいたい消費電力メーター (Windows向け)
+だいたい消費電力メーター (Windows向け)  v2
 
-- 通常モード : CPU使用率から消費電力を「推定」します（追加ソフト不要）
-- 実測モード : LibreHardwareMonitor が起動していれば、CPUパッケージ電力を読み取って
-               推定より精度を上げます（任意・管理者権限で起動する必要あり）
-
-壁コンセントの本当の消費電力ではなく、あくまで目安です。
+- CPU / GPU を一覧から選ぶと、その製品のTDPをもとに、使用率に応じた消費電力を「推定」します。
+- 一覧の値は 公式=通常の字 / 第三者DB・推定=斜体 で区別して表示します。
+- 追加ソフトが入っていれば、可能な部分は実測値に切り替わります (任意)。
+    * LibreHardwareMonitor を管理者権限で起動 → CPUパッケージ電力
+    * NVIDIA GPU は nvidia-smi → GPU電力
+- 壁コンセントの本当の消費電力ではなく、あくまで目安です。
 必要なもの: Python 3.9+ と  pip install psutil
 """
 import csv
@@ -17,6 +18,7 @@ import threading
 import time
 import tkinter as tk
 from collections import deque
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 try:
@@ -30,26 +32,74 @@ except ImportError:
     )
     sys.exit(1)
 
-SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".power_meter.json")
+import parts_data
 
-# (キー, 表示名, 初期値)  ※初期値はあくまで仮置き。自分のPCに合わせて変更してください
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".power_meter.json")
+FONT = "Meiryo UI"
+HISTORY_LEN = 120
+NO_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+SRC_LABEL = {"official": "公式", "thirdparty": "第三者DB", "estimated": "推定"}
+
+# (キー, 表示名, 初期値)  ※部品を選ぶと CPU/GPU の欄は自動で入ります
 FIELDS = [
     ("cpu_max", "CPUの高負荷時の消費電力 (W)", 65.0),
-    ("cpu_idle", "CPUのアイドル時の消費電力 (W)", 8.0),
+    ("cpu_idle", "CPUのアイドル時 (W)", 8.0),
+    ("gpu_max", "GPUの高負荷時の消費電力 (W)", 0.0),
+    ("gpu_idle", "GPUのアイドル時 (W)", 0.0),
     ("base", "その他の固定分: マザボ/SSD/ファン等 (W)", 30.0),
     ("eff", "電源ユニットの効率 (%)", 85.0),
     ("price", "電気代の単価 (円/kWh)", 31.0),
 ]
 DEFAULTS = {k: v for k, _, v in FIELDS}
+DEFAULTS.update({"cpu_key": "", "gpu_key": "", "gpu_mode": "none"})  # gpu_mode: none / igpu / dgpu
 
-HISTORY_LEN = 120  # グラフに出す秒数
+
+# ------------------------------------------------------------------ データ
+def load_parts():
+    cpus = [dict(zip(parts_data.CPU_FIELDS, r)) for r in parts_data.CPUS]
+    gpus = [dict(zip(parts_data.GPU_FIELDS, r)) for r in parts_data.GPUS]
+    for c in cpus:
+        c["key"] = f'{c["vendor"]}|{c["model"]}|{c["segment"]}'
+    for g in gpus:
+        g["key"] = f'{g["vendor"]}|{g["model"]}|{g["year"]}|{g["vram_gb"]}'
+    return cpus, gpus
+
+
+def fmt_ghz(base, boost):
+    if base and boost and base != boost:
+        return f"{base:g}-{boost:g} GHz"
+    v = boost or base
+    return f"{v:g} GHz" if v else "—"
+
+
+def fmt_cores(c):
+    if not c.get("cores"):
+        return "—"
+    s = f'{c["cores"]}C'
+    if c.get("threads"):
+        s += f'/{c["threads"]}T'
+    if c.get("pcores") and c.get("ecores"):
+        s += f' (P{c["pcores"]}+E{c["ecores"]})'
+    return s
+
+
+def fmt_vram(g):
+    v = g.get("vram_gb")
+    if not v:
+        return "—"
+    return f"{v:g} GB" if v >= 1 else f"{int(v * 1024)} MB"
 
 
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        return {k: float(data.get(k, DEFAULTS[k])) for k in DEFAULTS}
+        s = dict(DEFAULTS)
+        for k in DEFAULTS:
+            if k in data:
+                s[k] = data[k] if isinstance(DEFAULTS[k], str) else float(data[k])
+        return s
     except Exception:
         return dict(DEFAULTS)
 
@@ -62,18 +112,25 @@ def save_settings(s):
         pass
 
 
-def estimate_cpu_watts(load_pct, cpu_idle, cpu_max):
-    """CPU使用率(%)から、アイドル〜最大の間を直線で結んで推定する。"""
+# ------------------------------------------------------------------ 電力の計算
+def lerp_watts(load_pct, idle_w, max_w):
+    """使用率(%)から、アイドル〜最大の間を直線で結んで推定する。"""
     load = max(0.0, min(100.0, load_pct)) / 100.0
-    return cpu_idle + (cpu_max - cpu_idle) * load
+    return idle_w + (max_w - idle_w) * load
 
 
-def wall_watts(cpu_w, base_w, eff_pct):
+def wall_watts(dc_w, eff_pct):
     """DC側の合計を電源効率で割って、コンセント側の目安に直す。"""
     eff = max(0.5, min(1.0, eff_pct / 100.0))
-    return (cpu_w + base_w) / eff
+    return dc_w / eff
 
 
+def guess_idle(tdp_w, lo=2.0, hi=15.0):
+    """アイドル電力はデータが無いので TDP の約10% (2〜15W) と仮置きする。"""
+    return round(max(lo, min(hi, tdp_w * 0.10)), 1)
+
+
+# ------------------------------------------------------------------ 実測の読み取り (任意)
 def read_lhm_cpu_power():
     """LibreHardwareMonitor が動いていれば CPU Package の電力(W)を返す。無ければ None。"""
     cmd = [
@@ -83,8 +140,7 @@ def read_lhm_cpu_power():
         "| Select-Object Name,Value | ConvertTo-Json",
     ]
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=6, creationflags=flags)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=6, creationflags=NO_FLAGS)
         if out.returncode != 0 or not out.stdout.strip():
             return None
         data = json.loads(out.stdout)
@@ -98,26 +154,163 @@ def read_lhm_cpu_power():
     return None
 
 
+def read_nvidia_power():
+    """NVIDIA GPU の消費電力(W)。nvidia-smi が無ければ None。"""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=4, creationflags=NO_FLAGS)
+        if out.returncode != 0:
+            return None
+        return float(out.stdout.strip().splitlines()[0])
+    except Exception:
+        return None
+
+
+def read_gpu_util():
+    """Windows標準のカウンターから GPU(3D) 使用率(%)。取れなければ None。"""
+    cmd = [
+        "powershell", "-NoProfile", "-Command",
+        "$s=(Get-Counter '\\GPU Engine(*engtype_3D*)\\Utilization Percentage' -ErrorAction SilentlyContinue)"
+        ".CounterSamples | Measure-Object CookedValue -Sum; if($s.Sum -ne $null){[math]::Round($s.Sum,1)}",
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=NO_FLAGS)
+        txt = out.stdout.strip()
+        return min(100.0, float(txt)) if txt else None
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------ 部品選択ダイアログ
+class PartPicker(tk.Toplevel):
+    def __init__(self, master, kind, rows, ital_font, on_pick):
+        super().__init__(master)
+        self.kind, self.rows, self.on_pick = kind, rows, on_pick
+        self.title("CPUを選ぶ" if kind == "cpu" else "GPU(グラフィックスカード)を選ぶ")
+        self.geometry("900x560")
+        self.transient(master)
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=8, pady=6)
+        ttk.Label(bar, text="メーカー").pack(side="left")
+        vendors = ["すべて"] + sorted({r["vendor"] for r in rows})
+        self.vendor = tk.StringVar(value="すべて")
+        cb = ttk.Combobox(bar, textvariable=self.vendor, values=vendors, width=10, state="readonly")
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        ttk.Label(bar, text="検索").pack(side="left", padx=(10, 0))
+        self.query = tk.StringVar()
+        ent = ttk.Entry(bar, textvariable=self.query, width=24)
+        ent.pack(side="left", padx=4)
+        ent.bind("<KeyRelease>", lambda e: self.refresh())
+        self.desk = tk.BooleanVar(value=False)
+        if kind == "cpu":
+            ttk.Checkbutton(bar, text="デスクトップ向けのみ", variable=self.desk,
+                            command=self.refresh).pack(side="left", padx=10)
+        ent.focus_set()
+
+        if kind == "cpu":
+            cols = [("model", "モデル", 290), ("year", "年", 50), ("cores", "コア/スレッド", 130),
+                    ("ghz", "周波数", 110), ("tdp", "TDP", 60), ("src", "出典", 70)]
+        else:
+            cols = [("model", "モデル", 290), ("year", "年", 50), ("vram", "VRAM", 80),
+                    ("mem", "メモリ種別", 90), ("tdp", "消費電力", 70), ("src", "出典", 80)]
+        self.tree = ttk.Treeview(self, columns=[c[0] for c in cols], show="headings", height=18)
+        for key, label, w in cols:
+            self.tree.heading(key, text=label)
+            self.tree.column(key, width=w, anchor="w" if key == "model" else "center")
+        self.tree.tag_configure("unofficial", font=ital_font, foreground="#555555")
+        sb = ttk.Scrollbar(self, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=4)
+        sb.pack(side="left", fill="y", pady=4)
+        self.tree.bind("<Double-1>", lambda e: self.choose())
+
+        side = ttk.Frame(self)
+        side.pack(side="bottom", fill="x", padx=8, pady=6)
+        self.info = ttk.Label(side, text="※ 斜体は公式でない値（第三者DBの値、または近い製品で代用した推定）です。",
+                              font=(FONT, 8), foreground="#555", wraplength=860, justify="left")
+        self.info.pack(anchor="w")
+        btn = ttk.Frame(side)
+        btn.pack(anchor="e", pady=4)
+        ttk.Button(btn, text="これにする", command=self.choose).pack(side="left", padx=4)
+        ttk.Button(btn, text="キャンセル", command=self.destroy).pack(side="left")
+        self.tree.bind("<<TreeviewSelect>>", self.show_note)
+        self.refresh()
+
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        q = self.query.get().strip().lower()
+        v = self.vendor.get()
+        self.shown = {}
+        for r in self.rows:
+            if v != "すべて" and r["vendor"] != v:
+                continue
+            if self.kind == "cpu" and self.desk.get() and not str(r["segment"]).startswith("Desktop"):
+                continue
+            if q and q not in r["model"].lower():
+                continue
+            if self.kind == "cpu":
+                vals = (r["model"], r["year"] or "—", fmt_cores(r), fmt_ghz(r["base_ghz"], r["boost_ghz"]),
+                        f'{r["tdp_w"]:g} W', SRC_LABEL[r["src"]])
+            else:
+                vals = (r["model"], r["year"], fmt_vram(r), r["mem_type"] or "—",
+                        f'{r["tdp_w"]:g} W', SRC_LABEL[r["src"]])
+            tags = ("unofficial",) if r["src"] != "official" else ()
+            iid = self.tree.insert("", "end", values=vals, tags=tags)
+            self.shown[iid] = r
+            if len(self.shown) >= 1500:
+                break
+
+    def show_note(self, _e=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        r = self.shown[sel[0]]
+        note = r.get("note") or ""
+        extra = f"  【{SRC_LABEL[r['src']]}】{note}" if (note or r["src"] != "official") else ""
+        self.info.config(text="※ 斜体は公式でない値（第三者DBの値、または近い製品で代用した推定）です。" + extra)
+
+    def choose(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self.on_pick(self.shown[sel[0]])
+        self.destroy()
+
+
+# ------------------------------------------------------------------ アプリ本体
 class App:
     def __init__(self, root):
         self.root = root
         root.title("だいたい消費電力メーター")
         root.resizable(False, False)
 
+        self.cpus, self.gpus = load_parts()
         self.s = load_settings()
+        self.cpu_sel = next((c for c in self.cpus if c["key"] == self.s["cpu_key"]), None)
+        self.gpu_sel = next((g for g in self.gpus if g["key"] == self.s["gpu_key"]), None)
+
         self.hist = deque(maxlen=HISTORY_LEN)
-        self.measured = None  # LibreHardwareMonitor から取れた CPU電力
+        self.cpu_measured = None
+        self.gpu_measured = None
+        self.gpu_util = None
         self.stop = False
         self.reset_totals()
-
         self.log_file = None
         self.log_writer = None
 
+        self.ital = tkfont.Font(family=FONT, size=9, slant="italic")
+        self.norm = tkfont.Font(family=FONT, size=9)
+
         self.build_ui()
-        psutil.cpu_percent(interval=None)  # 初回の空読み
+        self.refresh_part_labels()
+        psutil.cpu_percent(interval=None)
         self.last_t = time.monotonic()
 
-        threading.Thread(target=self.lhm_worker, daemon=True).start()
+        threading.Thread(target=self.cpu_worker, daemon=True).start()
+        threading.Thread(target=self.gpu_worker, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(1000, self.tick)
 
@@ -129,36 +322,67 @@ class App:
         self.n = 0
         self.max_w = 0.0
 
-    def lhm_worker(self):
+    def cpu_worker(self):
         while not self.stop:
             val = read_lhm_cpu_power()
-            self.measured = val
+            self.cpu_measured = val
             time.sleep(2 if val is not None else 10)
+
+    def gpu_worker(self):
+        smi_fail = 0  # nvidia-smi が3回続けて失敗したら、NVIDIA以外とみなして試すのをやめる
+        while not self.stop:
+            mode = self.s.get("gpu_mode", "none")
+            if mode == "dgpu":
+                w = read_nvidia_power() if smi_fail < 3 else None
+                smi_fail = 0 if w is not None else smi_fail + 1
+                self.gpu_measured = w
+                self.gpu_util = read_gpu_util()
+                time.sleep(2)
+            else:
+                self.gpu_measured = None
+                self.gpu_util = None
+                time.sleep(3)
 
     # ---------- UI ----------
     def build_ui(self):
         pad = {"padx": 10, "pady": 4}
         top = ttk.Frame(self.root)
         top.pack(fill="x", **pad)
-
-        self.big = ttk.Label(top, text="--- W", font=("Meiryo UI", 32, "bold"))
+        self.big = ttk.Label(top, text="--- W", font=(FONT, 32, "bold"))
         self.big.pack(side="left")
-        self.mode = ttk.Label(top, text="", font=("Meiryo UI", 9))
+        self.mode = ttk.Label(top, text="", font=(FONT, 9), justify="left")
         self.mode.pack(side="left", padx=12, anchor="s")
 
-        self.canvas = tk.Canvas(self.root, width=480, height=150, bg="white",
+        self.canvas = tk.Canvas(self.root, width=560, height=150, bg="white",
                                 highlightthickness=1, highlightbackground="#aaa")
         self.canvas.pack(**pad)
-
-        self.stats = ttk.Label(self.root, text="", font=("Meiryo UI", 10), justify="left")
+        self.stats = ttk.Label(self.root, text="", font=(FONT, 10), justify="left")
         self.stats.pack(anchor="w", **pad)
 
-        box = ttk.LabelFrame(self.root, text="設定（自分のPCに合わせて変更）")
+        # 部品選択
+        parts = ttk.LabelFrame(self.root, text="部品を選ぶ")
+        parts.pack(fill="x", **pad)
+        ttk.Button(parts, text="CPUを選ぶ…", command=self.pick_cpu, width=14).grid(row=0, column=0, padx=6, pady=3)
+        self.cpu_label = ttk.Label(parts, text="", font=(FONT, 9), wraplength=420, justify="left")
+        self.cpu_label.grid(row=0, column=1, sticky="w")
+        ttk.Button(parts, text="GPUを選ぶ…", command=self.pick_gpu, width=14).grid(row=1, column=0, padx=6, pady=3)
+        self.gpu_label = ttk.Label(parts, text="", font=(FONT, 9), wraplength=420, justify="left")
+        self.gpu_label.grid(row=1, column=1, sticky="w")
+        row = ttk.Frame(parts)
+        row.grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        self.gmode = tk.StringVar(value=self.s["gpu_mode"])
+        for text, val in (("GPUなし", "none"), ("内蔵GPU(CPUに含む)", "igpu"), ("単体GPUあり", "dgpu")):
+            ttk.Radiobutton(row, text=text, value=val, variable=self.gmode,
+                            command=self.on_gpu_mode).pack(side="left", padx=4)
+        ttk.Label(parts, text="※ 斜体 = 公式でない値 (第三者DBの値 / 近い製品で代用した推定)",
+                  font=(FONT, 8), foreground="#555").grid(row=3, column=0, columnspan=2, sticky="w", padx=6)
+
+        box = ttk.LabelFrame(self.root, text="設定（部品を選ぶと自動で入ります。手で直してもOK）")
         box.pack(fill="x", **pad)
         self.entries = {}
         for i, (key, label, _) in enumerate(FIELDS):
             ttk.Label(box, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=2)
-            var = tk.StringVar(value=str(self.s[key]))
+            var = tk.StringVar(value=f"{self.s[key]:g}")
             ttk.Entry(box, textvariable=var, width=8).grid(row=i, column=1, padx=6, pady=2)
             self.entries[key] = var
 
@@ -170,23 +394,80 @@ class App:
         ttk.Checkbutton(btns, text="CSVに記録する", variable=self.log_var,
                         command=self.toggle_log).pack(side="left", padx=6)
 
-        note = ("※ ソフトで測れるのはCPU周辺の目安のみ。壁の電力計とは数十%ずれることがあります。\n"
-                "※ LibreHardwareMonitor を管理者で起動しておくと、CPU分が実測値に切り替わります。")
-        ttk.Label(self.root, text=note, font=("Meiryo UI", 8), foreground="#555").pack(
-            anchor="w", padx=10, pady=(0, 8))
+        note = ("※ ソフトで測れるのは一部だけ。壁の電力計とは数十%ずれることがあります。\n"
+                "※ 実測に切り替わる条件: CPU=LibreHardwareMonitorを管理者で起動 / GPU=NVIDIA製(nvidia-smi)")
+        ttk.Label(self.root, text=note, font=(FONT, 8), foreground="#555").pack(anchor="w", padx=10, pady=(0, 8))
+
+    # ---------- 部品選択 ----------
+    def pick_cpu(self):
+        PartPicker(self.root, "cpu", self.cpus, self.ital, self.set_cpu)
+
+    def pick_gpu(self):
+        PartPicker(self.root, "gpu", self.gpus, self.ital, self.set_gpu)
+
+    def set_cpu(self, c):
+        self.cpu_sel = c
+        self.s["cpu_key"] = c["key"]
+        self.entries["cpu_max"].set(f'{c["tdp_w"]:g}')
+        self.entries["cpu_idle"].set(f'{guess_idle(c["tdp_w"]):g}')
+        self.apply_settings()
+        self.refresh_part_labels()
+
+    def set_gpu(self, g):
+        self.gpu_sel = g
+        self.s["gpu_key"] = g["key"]
+        self.entries["gpu_max"].set(f'{g["tdp_w"]:g}')
+        self.entries["gpu_idle"].set(f'{guess_idle(g["tdp_w"], 2.0, 20.0):g}')
+        if self.gmode.get() == "none":
+            self.gmode.set("dgpu")
+        self.apply_settings()
+        self.on_gpu_mode()
+        self.refresh_part_labels()
+
+    def on_gpu_mode(self):
+        self.s["gpu_mode"] = self.gmode.get()
+        if self.gmode.get() in ("none", "igpu"):
+            self.entries["gpu_max"].set("0")
+            self.entries["gpu_idle"].set("0")
+        elif self.gpu_sel:
+            self.entries["gpu_max"].set(f'{self.gpu_sel["tdp_w"]:g}')
+            self.entries["gpu_idle"].set(f'{guess_idle(self.gpu_sel["tdp_w"], 2.0, 20.0):g}')
+        self.apply_settings()
+        self.refresh_part_labels()
+
+    def refresh_part_labels(self):
+        c, g = self.cpu_sel, self.gpu_sel
+        if c:
+            t = (f'{c["model"]}  {fmt_cores(c)}  {fmt_ghz(c["base_ghz"], c["boost_ghz"])}  '
+                 f'TDP {c["tdp_w"]:g} W  [{SRC_LABEL[c["src"]]}]')
+            self.cpu_label.config(text=t, font=self.norm if c["src"] == "official" else self.ital)
+        else:
+            self.cpu_label.config(text="未選択 (下の設定欄の数字で推定します)", font=self.norm)
+        mode = self.gmode.get()
+        if mode == "none":
+            self.gpu_label.config(text="GPUなし", font=self.norm)
+        elif mode == "igpu":
+            self.gpu_label.config(text="内蔵GPU: CPUの電力に含まれます", font=self.norm)
+        elif g:
+            t = (f'{g["model"]}  VRAM {fmt_vram(g)}  {g["mem_type"] or ""}  '
+                 f'{g["tdp_w"]:g} W  [{SRC_LABEL[g["src"]]}]')
+            self.gpu_label.config(text=t, font=self.norm if g["src"] == "official" else self.ital)
+        else:
+            self.gpu_label.config(text="未選択", font=self.norm)
 
     def apply_settings(self):
         try:
             new = {k: float(v.get()) for k, v in self.entries.items()}
-            if new["cpu_max"] < new["cpu_idle"]:
+            if new["cpu_max"] < new["cpu_idle"] or new["gpu_max"] < new["gpu_idle"]:
                 raise ValueError("最大がアイドルより小さくなっています")
             if not (50 <= new["eff"] <= 100):
                 raise ValueError("電源効率は50〜100%で指定してください")
         except ValueError as e:
             messagebox.showerror("入力エラー", f"数値を確認してください。\n{e}")
             return
-        self.s = new
-        save_settings(new)
+        self.s.update(new)
+        self.s["gpu_mode"] = self.gmode.get()
+        save_settings(self.s)
 
     # ---------- CSV ----------
     def toggle_log(self):
@@ -196,7 +477,7 @@ class App:
             self.log_file = open(path, "a", newline="", encoding="utf-8-sig")
             self.log_writer = csv.writer(self.log_file)
             if new_file:
-                self.log_writer.writerow(["時刻", "CPU使用率(%)", "推定消費電力(W)", "方式"])
+                self.log_writer.writerow(["時刻", "CPU使用率(%)", "GPU使用率(%)", "合計(W)", "CPU(W)", "GPU(W)", "方式"])
             messagebox.showinfo("記録開始", f"次のファイルに追記します:\n{path}")
         else:
             self.close_log()
@@ -212,15 +493,25 @@ class App:
         now = time.monotonic()
         dt = now - self.last_t
         self.last_t = now
+        s = self.s
 
         cpu_pct = psutil.cpu_percent(interval=None)
-        measured = self.measured
-        if measured is not None:
-            cpu_w, mode = measured, "実測(LibreHardwareMonitor)"
+        if self.cpu_measured is not None:
+            cpu_w, cpu_mode = self.cpu_measured, "実測"
         else:
-            cpu_w = estimate_cpu_watts(cpu_pct, self.s["cpu_idle"], self.s["cpu_max"])
-            mode = "推定(CPU使用率から)"
-        w = wall_watts(cpu_w, self.s["base"], self.s["eff"])
+            cpu_w, cpu_mode = lerp_watts(cpu_pct, s["cpu_idle"], s["cpu_max"]), "推定"
+
+        mode = s.get("gpu_mode", "none")
+        if mode == "dgpu":
+            if self.gpu_measured is not None:
+                gpu_w, gpu_mode = self.gpu_measured, "実測"
+            else:
+                util = self.gpu_util if self.gpu_util is not None else 0.0
+                gpu_w, gpu_mode = lerp_watts(util, s["gpu_idle"], s["gpu_max"]), "推定"
+        else:
+            gpu_w, gpu_mode = 0.0, "-"
+
+        w = wall_watts(cpu_w + gpu_w + s["base"], s["eff"])
 
         self.hist.append(w)
         self.kwh += w * dt / 3_600_000.0
@@ -232,11 +523,13 @@ class App:
         elapsed = int(now - self.start_t)
         h, rem = divmod(elapsed, 3600)
         m, sec = divmod(rem, 60)
-        cost = self.kwh * self.s["price"]
-        month = avg * 24 * 30 / 1000.0 * self.s["price"]
+        cost = self.kwh * s["price"]
+        month = avg * 24 * 30 / 1000.0 * s["price"]
 
         self.big.config(text=f"{w:,.0f} W")
-        self.mode.config(text=f"{mode}\nCPU使用率 {cpu_pct:.0f}%")
+        gpu_txt = f"GPU {gpu_w:.0f}W({gpu_mode})" if mode == "dgpu" else "GPU -"
+        self.mode.config(text=(f"CPU {cpu_w:.0f}W({cpu_mode}) 使用率{cpu_pct:.0f}%\n{gpu_txt}\n"
+                               f"その他 {s['base']:.0f}W(固定値)"))
         self.stats.config(text=(
             f"平均 {avg:,.0f} W　最大 {self.max_w:,.0f} W　経過 {h}:{m:02d}:{sec:02d}\n"
             f"積算 {self.kwh:.4f} kWh　≒ {cost:,.2f} 円\n"
@@ -245,31 +538,33 @@ class App:
         self.draw_graph()
 
         if self.log_writer:
-            self.log_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), f"{cpu_pct:.0f}", f"{w:.1f}", mode])
+            self.log_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), f"{cpu_pct:.0f}",
+                                      "" if self.gpu_util is None else f"{self.gpu_util:.0f}",
+                                      f"{w:.1f}", f"{cpu_w:.1f}", f"{gpu_w:.1f}", f"CPU{cpu_mode}/GPU{gpu_mode}"])
             self.log_file.flush()
-
         self.root.after(1000, self.tick)
 
     def draw_graph(self):
         c = self.canvas
         c.delete("all")
-        W, H, L, B = 480, 150, 38, 18
+        W, H, L, B = 560, 150, 38, 18
         if not self.hist:
             return
         top = max(50.0, max(self.hist) * 1.2)
         for frac in (0, 0.5, 1.0):
             y = (H - B) - (H - B - 8) * frac
             c.create_line(L, y, W - 6, y, fill="#e3e3e3")
-            c.create_text(L - 4, y, text=f"{top * frac:.0f}", anchor="e", font=("Meiryo UI", 8), fill="#666")
+            c.create_text(L - 4, y, text=f"{top * frac:.0f}", anchor="e", font=(FONT, 8), fill="#666")
         pts = []
         n = len(self.hist)
+        span = W - 6 - L
         for i, v in enumerate(self.hist):
-            x = L + (W - 6 - L) * (i / max(1, HISTORY_LEN - 1)) + (W - 6 - L) * (HISTORY_LEN - n) / max(1, HISTORY_LEN - 1)
+            x = L + span * ((HISTORY_LEN - n + i) / max(1, HISTORY_LEN - 1))
             y = (H - B) - (H - B - 8) * (v / top)
             pts += [x, y]
         if len(pts) >= 4:
             c.create_line(*pts, fill="#2b7de9", width=2)
-        c.create_text(W - 6, H - 6, text="直近2分 (W)", anchor="e", font=("Meiryo UI", 8), fill="#666")
+        c.create_text(W - 6, H - 6, text="直近2分 (W)", anchor="e", font=(FONT, 8), fill="#666")
 
     def on_close(self):
         self.stop = True
