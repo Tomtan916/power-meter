@@ -1,0 +1,37 @@
+name: Build Windows exe
+
+on:
+  workflow_dispatch:        # GitHubの画面から手動で実行できる
+  push:
+    tags: ["v*"]            # v1.0 のようなタグを付けると、配布用リリースも自動作成
+
+permissions:
+  contents: write           # リリースにexeを添付するために必要
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install pyinstaller psutil
+
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name power_meter power_meter.py
+
+      - name: Upload exe as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: power_meter-windows
+          path: dist/power_meter.exe
+
+      - name: Attach exe to GitHub Release (tag push only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/power_meter.exe
